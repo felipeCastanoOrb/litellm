@@ -430,9 +430,9 @@ def _form_values(request: httpx.Request) -> dict[str, bytes]:
     }
 
 
-def _transcribe(
+def _transcribe_request(
     respx_mock: respx.MockRouter, body: bytes, **params: object
-) -> tuple[TranscriptionResponse, dict[str, bytes]]:
+) -> tuple[TranscriptionResponse, httpx.Request]:
     api_base: Final = "http://localhost:12346"
     route: Final = respx_mock.post(f"{api_base}/v1/speech-to-text").mock(
         return_value=httpx.Response(200, content=body, headers={"content-type": "application/json"})
@@ -444,7 +444,14 @@ def _transcribe(
         api_key=ELEVENLABS_API_KEY,
         **params,
     )
-    return response, _form_values(route.calls.last.request)
+    return response, route.calls.last.request
+
+
+def _transcribe(
+    respx_mock: respx.MockRouter, body: bytes, **params: object
+) -> tuple[TranscriptionResponse, dict[str, bytes]]:
+    response, request = _transcribe_request(respx_mock, body, **params)
+    return response, _form_values(request)
 
 
 def _transcribe_spoken_body(
@@ -520,6 +527,116 @@ def test_elevenlabs_transcription_keeps_native_text_and_metadata_for_non_subtitl
     assert response["words"][0]["speaker"] == "speaker_0"
     assert response["audio_events"] == [{"text": "(applause)", "start": 1.2, "end": 2.0}]
     assert response["duration"] == SPOKEN_BODY["audio_duration_secs"]
+
+
+TRANSCRIPT_EDITED_VALUE: Final = {
+    "kind": "transcript",
+    "edited_text": "Four [CENSURADO] again",
+    "text": "Four [CENSURADO] again",
+    "message_type": "edited_transcript",
+}
+EDITED_TRANSCRIPT_VALUES: Final = (
+    {
+        "kind": "transcript",
+        "edited_text": "Hola [CENSURADO]",
+        "text": "Hola [CENSURADO]",
+        "message_type": "edited_transcript",
+    },
+    {"kind": "error", "error_type": "edit_failed", "message": "Edit failed"},
+    {"kind": "future_kind", "extra": {"a": [1, 2]}, "edited_text": "x"},
+    {},
+    False,
+    0,
+    "",
+    [],
+    "¿Qué? ñandú, [CENSURADO]",
+    "  padded\n text  ",
+    {"kind": "transcript", "edited_text": "  padded\n text  ", "message_type": "edited_transcript"},
+)
+TRANSCRIPT_EDIT_VALUES: Final = (
+    (
+        "Replace every profane, insulting, threatening or violent word or expression with [CENSURADO]. "
+        "Do not change, add, remove or reorder any other word, and keep the original language, punctuation and spelling."
+    ),
+    "Sustituye cada palabra malsonante por [CENSURADO], ñandú ¿qué? ¡ya!",
+    "x" * 2000,
+    "linea uno\nlinea dos\r\nlinea tres",
+    "dijo \"hola\" y 'adios'",
+    "  padded  ",
+)
+
+
+@pytest.mark.parametrize("value", EDITED_TRANSCRIPT_VALUES)
+def test_transform_audio_transcription_response_copies_any_non_null_edited_transcript(value: object):
+    payload: Final = {"text": "hola", "edited_transcript": value}
+
+    dumped: Final = _transform(payload).model_dump()
+
+    assert json.dumps(dumped["edited_transcript"], sort_keys=True) == json.dumps(value, sort_keys=True)
+    assert dumped["text"] == "hola"
+
+
+@pytest.mark.parametrize("response_format", (None, *NATIVE_FORMATS))
+def test_elevenlabs_transcription_returns_edited_transcript_for_native_formats(
+    response_format: str | None, respx_mock: respx.MockRouter
+):
+    body: Final = json.dumps({**SPOKEN_BODY, "edited_transcript": TRANSCRIPT_EDITED_VALUE}).encode()
+    params: Final = {} if response_format is None else {"response_format": response_format}
+
+    response, _ = _transcribe(respx_mock, body, drop_params=True, **params)
+
+    dumped: Final = response.model_dump()
+    assert dumped["edited_transcript"] == TRANSCRIPT_EDITED_VALUE
+    assert response.text == SPOKEN_BODY["text"]
+
+
+def test_transform_audio_transcription_response_keeps_the_original_transcript_beside_the_edited_one():
+    without_edited: Final = _transform(SPOKEN_BODY).model_dump()
+    payload: Final = {**SPOKEN_BODY, "edited_transcript": TRANSCRIPT_EDITED_VALUE}
+
+    response: Final = _transform(payload)
+
+    assert response.model_dump() == {**without_edited, "edited_transcript": TRANSCRIPT_EDITED_VALUE}
+    assert response._hidden_params == payload
+
+
+@pytest.mark.parametrize("payload", [SPOKEN_BODY, {**SPOKEN_BODY, "edited_transcript": None}])
+def test_transform_audio_transcription_response_has_no_edited_transcript_key_when_absent_or_null(
+    payload: dict[str, object],
+):
+    dumped: Final = _transform(payload).model_dump()
+
+    assert dumped == _transform(SPOKEN_BODY).model_dump()
+    assert "edited_transcript" not in dumped
+
+
+@pytest.mark.parametrize("value", TRANSCRIPT_EDIT_VALUES)
+def test_elevenlabs_transcription_forwards_transcript_edit_verbatim(value: str, respx_mock: respx.MockRouter):
+    _, request = _transcribe_request(
+        respx_mock, json.dumps(SPOKEN_BODY).encode(), transcript_edit=value, drop_params=True
+    )
+
+    form: Final = _form_values(request)
+    assert form["transcript_edit"] == value.encode("utf-8")
+    assert request.content.count(b'name="transcript_edit"') == 1
+    assert not {"entity_detection", "entity_redaction", "use_multi_channel"} & set(form)
+
+
+def test_elevenlabs_transcription_forwards_transcript_edit_with_verbose_json(respx_mock: respx.MockRouter):
+    instruction: Final = TRANSCRIPT_EDIT_VALUES[0]
+
+    _, request = _transcribe_request(
+        respx_mock,
+        json.dumps(SPOKEN_BODY).encode(),
+        transcript_edit=instruction,
+        response_format="verbose_json",
+        drop_params=True,
+    )
+
+    form: Final = _form_values(request)
+    assert form["transcript_edit"] == instruction.encode("utf-8")
+    assert "response_format" not in form
+    assert request.content.count(b'name="transcript_edit"') == 1
 
 
 PASSING_TIMESTAMPS: Final = (("0", 0.0), ("2", 2.0), ("0.44", 0.44), ("6.5", 6.5), ("1e300", 1e300))

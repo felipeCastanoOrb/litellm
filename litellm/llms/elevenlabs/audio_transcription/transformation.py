@@ -198,6 +198,10 @@ class ElevenLabsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             if duration is not None and duration >= 0:
                 response["duration"] = duration
 
+            edited_transcript: Final = response_object.get("edited_transcript")
+            if edited_transcript is not None:
+                response["edited_transcript"] = edited_transcript
+
             # Store full response in hidden params
             response._hidden_params = response_json
 
